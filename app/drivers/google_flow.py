@@ -255,7 +255,7 @@ class GoogleFlowDriver:
         # 5. Chờ chính xác thời điểm ảnh mới hoàn thành (Network + DOM + Image Loaded)
         logger.info("Đang theo dõi tiến trình tạo ảnh (tối đa %ds) …", config.IMAGE_GENERATION_TIMEOUT)
         try:
-            new_img_locator = await self._wait_for_new_image(page, existing_ids)
+            new_img_locator = await self._wait_for_new_image(page, existing_ids, aspect_ratio)
         except TimeoutError:
             self._late_from = existing_ids  # its picture may still arrive: the next prompt waits for it first
             raise
@@ -462,7 +462,11 @@ class GoogleFlowDriver:
 
     # ── Wait for image (Độ chính xác cao) ─────────────────────────────────────
 
-    async def _wait_for_new_image(self, page: Page, existing_ids: set[str]):
+    # A picture cannot be generated this fast: a tile that shows up sooner is something else (a reference
+    # image that finished uploading late), never this prompt's picture.
+    MIN_GENERATION_SECONDS = 5
+
+    async def _wait_for_new_image(self, page: Page, existing_ids: set[str], aspect: Optional[str] = None):
         """
         Nhận biết CHÍNH XÁC thời điểm ảnh tạo xong:
         1. Một thẻ <img> mới xuất hiện trong <flow-image-tile> với ID chưa từng có trước đó.
@@ -473,6 +477,12 @@ class GoogleFlowDriver:
         # now, so a NEW one means this request was refused: stop right away instead of waiting for the timeout.
         # generate_image reloads the page once and retries; a second refusal stops the batch.
         refused_before = await self._count_refusals(page)
+        known = set(existing_ids)
+        started = time.monotonic()
+        want = None
+        if aspect and ":" in aspect:
+            a, b = aspect.split(":", 1)
+            want = float(a) / float(b)
 
         while time.monotonic() < deadline:
             if await self._count_refusals(page) > refused_before:
@@ -495,16 +505,28 @@ class GoogleFlowDriver:
                         if (id && !knownSet.has(id)) {
                             // Kiểm tra ảnh đã load xong và có kích thước thực tế
                             if (img.complete && img.naturalWidth > 0) {
-                                return { found: true, id: id, index: i };
+                                return { found: true, id: id, index: i, w: img.naturalWidth, h: img.naturalHeight };
                             }
                         }
                     }
                     return { found: false };
                 }""",
-                list(existing_ids)
+                list(known)
             )
 
             if new_image_found.get("found"):
+                nid = new_image_found.get("id")
+                w, h = new_image_found.get("w") or 0, new_image_found.get("h") or 0
+                if time.monotonic() - started < self.MIN_GENERATION_SECONDS:
+                    logger.warning("Bỏ qua ảnh hiện ra ngay sau khi gửi (%sx%s) — không phải ảnh vừa tạo: %s",
+                                   w, h, str(nid)[:60])
+                    known.add(nid)
+                    continue
+                if want and w and h and abs((w / h) / want - 1) > 0.12:
+                    logger.warning("Bỏ qua ảnh sai khung hình (%sx%s, cần %s) — không phải ảnh vừa tạo: %s",
+                                   w, h, aspect, str(nid)[:60])
+                    known.add(nid)
+                    continue
                 logger.info("🎉 Phát hiện ảnh mới đã hoàn tất! ID/URL: %s", str(new_image_found.get("id"))[:60])
                 # Trả về locator của ảnh mới nhất
                 return page.locator("flow-image-tile img").nth(new_image_found["index"])
@@ -996,8 +1018,7 @@ class GoogleFlowDriver:
 
         pill = await self._prompt_bar_settings_text(page)
         logger.info("Thanh prompt sau khi chỉnh: %s", pill)
-        want = "crop_" + aspect.replace(":", "_")
-        if pill and want not in pill:
+        if pill and not self._pill_shows_aspect(pill, aspect):
             # A picture got selected (prompt bar shows crop_original) or the choice did not stick: reload the
             # project page, which clears any selection, and check the bar again.
             logger.warning("Thanh prompt chưa đúng %s (%s) — tải lại trang project rồi kiểm tra lại.", aspect, pill)
@@ -1005,7 +1026,7 @@ class GoogleFlowDriver:
             await editor.wait_for(state="visible", timeout=config.PAGE_LOAD_TIMEOUT * 1000)
             await page.wait_for_timeout(2_000)
             pill = await self._prompt_bar_settings_text(page)
-            if pill and want not in pill:
+            if pill and not self._pill_shows_aspect(pill, aspect):
                 if not _retry:
                     raise RuntimeError(f"Không đặt được khung hình {aspect} trên Flow (thanh prompt: {pill}).")
                 self._aspect_for = None
@@ -1015,6 +1036,33 @@ class GoogleFlowDriver:
 
         self._aspect_for = key
         logger.info("✅ Đã thiết lập xong loại khung hình: %s", aspect)
+
+    # Icon names Flow shows on the prompt-bar pill for each ratio (Material "crop_*" icons).
+    _PILL_ICONS = {
+        "16:9": ("crop_16_9",),
+        "9:16": ("crop_9_16",),
+        "1:1": ("crop_square", "crop_1_1"),
+        "3:4": ("crop_portrait", "crop_3_4"),
+        "4:3": ("crop_landscape", "crop_4_3"),
+    }
+
+    @classmethod
+    def _pill_shows_aspect(cls, pill: str, aspect: str) -> bool:
+        """
+        False only when the pill clearly shows something else: "crop_original" (a picture is selected, so the
+        next image would keep that picture's shape) or the icon of another ratio. An icon we do not know is
+        accepted, so a renamed icon never blocks generation.
+        """
+        icons = re.findall(r"crop_[a-z0-9_]+", pill)
+        if not icons:
+            return True
+        mine = cls._PILL_ICONS.get(aspect, ())
+        if any(i in mine for i in icons):
+            return True
+        if "crop_original" in icons:
+            return False
+        others = {i for a, names in cls._PILL_ICONS.items() if a != aspect for i in names}
+        return not any(i in others for i in icons)
 
     async def _prompt_bar_settings_text(self, page: Page) -> str:
         """Text of the settings pill on the prompt bar, e.g. "🍌 Nano Banana 2.1 crop_16_9 x1"."""
