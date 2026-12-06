@@ -884,7 +884,7 @@ class GoogleFlowDriver:
 
         raise RuntimeError("Không tìm thấy nút mở Cài đặt khung hình trên thanh prompt của Flow.")
 
-    async def _ensure_aspect(self, page: Page, aspect: str) -> None:
+    async def _ensure_aspect(self, page: Page, aspect: str, _retry: bool = True) -> None:
         """
         Mở bảng cài đặt ở thanh prompt, chọn loại khung hình (16:9, 4:3, 1:1, 3:4, 9:16) và x1, rồi đóng lại.
         Nhớ (project, tỷ lệ) đã chỉnh để các ảnh sau không phải mở lại nếu cùng tỷ lệ.
@@ -918,31 +918,34 @@ class GoogleFlowDriver:
         except Exception:
             pass
 
-        # 5. Click chọn loại khung hình trong overlay
-        aspect_clicked = False
-        try:
-            aspect_clicked = await page.evaluate(
-                """(targetAspect) => {
-                    const overlay = document.querySelector('.cdk-overlay-pane');
-                    const root = overlay || document;
-                    const all = Array.from(root.querySelectorAll('*'));
-                    for (const el of all) {
-                        const t = (el.innerText || '').trim();
-                        if (t === targetAspect) {
-                            const clickable = el.closest('button, [role="radio"], [role="button"]') || el;
-                            clickable.click();
-                            return true;
+        # 5. Click chọn loại khung hình trong overlay.
+        # Giao diện mới (12/2026): tỷ lệ là một menu thả xuống (nút "Tỷ lệ khung hình: 9:16" → danh sách
+        # "16:9 | Màn hình rộng", "9:16 | Tin bài"…). Giao diện cũ: các nút 16:9 / 9:16 nằm sẵn trong bảng.
+        aspect_clicked = await self._pick_aspect_from_menu(page, aspect)
+        if not aspect_clicked:
+            try:
+                aspect_clicked = await page.evaluate(
+                    """(targetAspect) => {
+                        const overlay = document.querySelector('.cdk-overlay-pane');
+                        const root = overlay || document;
+                        const all = Array.from(root.querySelectorAll('*'));
+                        for (const el of all) {
+                            const t = (el.innerText || '').trim();
+                            if (t === targetAspect) {
+                                const clickable = el.closest('button, [role="radio"], [role="button"]') || el;
+                                clickable.click();
+                                return true;
+                            }
                         }
-                    }
-                    return false;
-                }""",
-                aspect,
-            )
-            if aspect_clicked:
-                logger.info("Đã chọn loại khung hình: %s", aspect)
-                await page.wait_for_timeout(300)
-        except Exception as exc:
-            logger.warning("Click qua JS gặp lỗi: %s", exc)
+                        return false;
+                    }""",
+                    aspect,
+                )
+                if aspect_clicked:
+                    logger.info("Đã chọn loại khung hình: %s", aspect)
+                    await page.wait_for_timeout(300)
+            except Exception as exc:
+                logger.warning("Click qua JS gặp lỗi: %s", exc)
 
         # Fallback bằng Playwright locators
         if not aspect_clicked:
@@ -991,8 +994,99 @@ class GoogleFlowDriver:
         editor = page.locator(_Sel.PROMPT).first
         await editor.wait_for(state="visible", timeout=5_000)
 
+        pill = await self._prompt_bar_settings_text(page)
+        logger.info("Thanh prompt sau khi chỉnh: %s", pill)
+        want = "crop_" + aspect.replace(":", "_")
+        if pill and want not in pill:
+            # A picture got selected (prompt bar shows crop_original) or the choice did not stick: reload the
+            # project page, which clears any selection, and check the bar again.
+            logger.warning("Thanh prompt chưa đúng %s (%s) — tải lại trang project rồi kiểm tra lại.", aspect, pill)
+            await page.reload(wait_until="domcontentloaded", timeout=60_000)
+            await editor.wait_for(state="visible", timeout=config.PAGE_LOAD_TIMEOUT * 1000)
+            await page.wait_for_timeout(2_000)
+            pill = await self._prompt_bar_settings_text(page)
+            if pill and want not in pill:
+                if not _retry:
+                    raise RuntimeError(f"Không đặt được khung hình {aspect} trên Flow (thanh prompt: {pill}).")
+                self._aspect_for = None
+                await self._ensure_aspect(page, aspect, _retry=False)
+                return
+            logger.info("Thanh prompt sau khi tải lại: %s", pill)
+
         self._aspect_for = key
         logger.info("✅ Đã thiết lập xong loại khung hình: %s", aspect)
+
+    async def _prompt_bar_settings_text(self, page: Page) -> str:
+        """Text of the settings pill on the prompt bar, e.g. "🍌 Nano Banana 2.1 crop_16_9 x1"."""
+        try:
+            editor = page.locator(_Sel.PROMPT).first
+            return await editor.evaluate("""(ed) => {
+                let box = ed.parentElement;
+                for (let i = 0; i < 8 && box; i++, box = box.parentElement) {
+                    const b = Array.from(box.querySelectorAll('button')).find(b =>
+                        b.classList.contains('settings-trigger-button') || (b.innerText || '').includes('Banana'));
+                    if (b) return (b.innerText || '').replace(/\\s+/g, ' ').trim();
+                }
+                return '';
+            }""")
+        except Exception:
+            return ""
+
+    ASPECT_MENU_TRIGGER = (
+        ".cdk-overlay-pane button.aspect-ratio-menu-trigger, "
+        ".cdk-overlay-pane button[aria-label^='Tỷ lệ khung hình'], "
+        ".cdk-overlay-pane button[aria-label^='Aspect ratio']"
+    )
+
+    async def _pick_aspect_from_menu(self, page: Page, aspect: str) -> bool:
+        """
+        Giao diện Flow có menu tỷ lệ thả xuống: mở menu và chọn mục có tỷ lệ đúng bằng `aspect`.
+        Trả về True khi nút menu báo đúng tỷ lệ; False khi không có menu này (giao diện cũ) để dùng cách cũ.
+        """
+        trigger = page.locator(self.ASPECT_MENU_TRIGGER).first
+        try:
+            if await trigger.count() == 0 or not await trigger.is_visible():
+                return False
+        except Exception:
+            return False
+
+        async def current() -> str:
+            label = (await trigger.get_attribute("aria-label")) or ""
+            text = (await trigger.inner_text()) or ""
+            return f"{label} {text}"
+
+        def shows(value: str) -> bool:
+            # "Tỷ lệ khung hình: 16:9" — match the ratio as a whole token (9:16 must not match 19:16).
+            return re.search(rf"(?<![\d:]){re.escape(aspect)}(?![\d:])", value) is not None
+
+        if shows(await current()):
+            logger.info("Loại khung hình đã là %s.", aspect)
+            return True
+
+        await trigger.click()
+        items = page.locator("[role='menuitemradio'], .mat-mdc-menu-item")
+        try:
+            await items.first.wait_for(state="visible", timeout=5_000)
+        except Exception:
+            raise RuntimeError("Mở menu tỷ lệ khung hình của Flow nhưng không thấy danh sách lựa chọn.")
+
+        picked = False
+        for i in range(await items.count()):
+            item = items.nth(i)
+            first = ((await item.inner_text()) or "").strip().split("\n")[0].strip()
+            if first == aspect:
+                await item.click()
+                picked = True
+                break
+        if not picked:
+            await page.keyboard.press("Escape")
+            raise RuntimeError(f"Menu tỷ lệ khung hình của Flow không có mục '{aspect}'.")
+
+        await page.wait_for_timeout(400)
+        if not shows(await current()):
+            raise RuntimeError(f"Đã chọn '{aspect}' trong menu tỷ lệ nhưng Flow vẫn hiển thị: {await current()}")
+        logger.info("Đã chọn loại khung hình: %s (menu)", aspect)
+        return True
 
     async def _close_aspect_popover(self, page: Page) -> None:
         """
@@ -1005,32 +1099,30 @@ class GoogleFlowDriver:
 
         logger.info("Đang đóng bảng cài đặt khung hình …")
 
-        # 1. Click backdrop của Angular CDK nếu có
-        try:
-            backdrop = page.locator(".cdk-overlay-backdrop").last
-            if await backdrop.count() > 0 and await backdrop.is_visible():
-                await backdrop.click(position={"x": 5, "y": 5}, force=True, timeout=2_000)
-                await page.wait_for_timeout(300)
-        except Exception:
-            pass
-
-        # 2. Click vùng trống bên ngoài trên canvas
-        if await overlay.count() > 0 and await overlay.is_visible():
-            try:
-                await page.mouse.click(100, 100)
-                await page.wait_for_timeout(300)
-            except Exception:
-                pass
-
-        # 3. Bấm Escape
-        if await overlay.count() > 0 and await overlay.is_visible():
+        # Never click the page itself to close it: the gallery sits under (100, 100), and clicking a picture
+        # selects it, which switches the prompt bar to "edit this picture" (crop_original) — the next picture
+        # then keeps that picture's shape instead of the chosen aspect.
+        # 1. Escape (closes the open menu, then the settings panel)
+        for _ in range(2):
+            if not (await overlay.count() > 0 and await overlay.is_visible()):
+                break
             try:
                 await page.keyboard.press("Escape")
                 await page.wait_for_timeout(300)
             except Exception:
+                break
+
+        # 2. Click the Angular CDK backdrop if there is one (it covers the page, so nothing under it is hit)
+        if await overlay.count() > 0 and await overlay.is_visible():
+            try:
+                backdrop = page.locator(".cdk-overlay-backdrop").last
+                if await backdrop.count() > 0 and await backdrop.is_visible():
+                    await backdrop.click(position={"x": 5, "y": 5}, force=True, timeout=2_000)
+                    await page.wait_for_timeout(300)
+            except Exception:
                 pass
 
-        # 4. Click vào editor để lấy lại tiêu điểm
+        # 3. Click into the editor to take focus back
         if await overlay.count() > 0 and await overlay.is_visible():
             try:
                 editor = page.locator(_Sel.PROMPT).first
