@@ -182,11 +182,24 @@ class GoogleFlowDriver:
         if self._page is None:
             raise RuntimeError("Driver chưa được start.")
 
-        try:
-            return await self._generate_once(prompt, aspect_ratio, reference_images, app_name, project_url)
-        except RuntimeError as exc:
-            if "FLOW_REFUSED" not in str(exc):
-                raise
+        # "Không thành công — Flow đang có lượng truy cập cao. Vui lòng thử lại sau." (nothing is charged):
+        # wait a little longer each time and send the same prompt again.
+        for wait_s in self.BUSY_RETRY_WAITS:
+            try:
+                return await self._generate_once(prompt, aspect_ratio, reference_images, app_name, project_url)
+            except RuntimeError as exc:
+                if "FLOW_BUSY" not in str(exc):
+                    if "FLOW_REFUSED" not in str(exc):
+                        raise
+                    break
+            logger.warning("Flow báo 'lượng truy cập cao' — đợi %ds rồi gửi lại ảnh này …", wait_s)
+            await self._page.wait_for_timeout(wait_s * 1000)
+        else:
+            try:
+                return await self._generate_once(prompt, aspect_ratio, reference_images, app_name, project_url)
+            except RuntimeError as exc:
+                if "FLOW_REFUSED" not in str(exc):
+                    raise
         # Refused once: reload the Flow page (like pressing F5) a single time and send this picture again.
         # A second refusal is final: the caller stops the batch and the user waits.
         logger.warning("Flow báo 'hoạt động bất thường' — tải lại trang Flow (F5) rồi thử lại ảnh này 1 lần …")
@@ -477,6 +490,7 @@ class GoogleFlowDriver:
         # now, so a NEW one means this request was refused: stop right away instead of waiting for the timeout.
         # generate_image reloads the page once and retries; a second refusal stops the batch.
         refused_before = await self._count_refusals(page)
+        busy_before = await self._count_busy(page)
         known = set(existing_ids)
         started = time.monotonic()
         want = None
@@ -494,6 +508,8 @@ class GoogleFlowDriver:
                     "FLOW_REFUSED: Google Flow từ chối tạo ảnh vì 'hoạt động bất thường'. "
                     "Hãy dừng tạo ảnh, đợi vài giờ rồi thử lại."
                 )
+            if await self._count_busy(page) > busy_before:
+                raise RuntimeError("FLOW_BUSY: Flow đang có lượng truy cập cao, lượt tạo này không thành công.")
             # Kiểm tra xem có ảnh nào mới và đã load xong chưa
             new_image_found = await page.evaluate(
                 """(knownIds) => {
@@ -543,6 +559,23 @@ class GoogleFlowDriver:
             f"Quá thời gian ({config.IMAGE_GENERATION_TIMEOUT}s) mà không nhận được ảnh mới. "
             "Google Flow có thể đang quá tải hoặc gặp lỗi tạo ảnh."
         )
+
+    # Waits before each resend when Flow is busy; after the last one the prompt is sent once more, then it fails.
+    BUSY_RETRY_WAITS = (20, 40, 60)
+
+    async def _count_busy(self, page: Page) -> int:
+        """How many 'Flow is busy, try again later' failure tiles the page shows (Vietnamese or English UI)."""
+        try:
+            return await page.evaluate(
+                """() => {
+                    const t = (document.body && document.body.innerText || '').toLowerCase();
+                    let n = 0;
+                    for (const k of ['lượng truy cập cao', 'high traffic', 'high demand']) n += t.split(k).length - 1;
+                    return n;
+                }"""
+            )
+        except Exception:
+            return 0
 
     async def _count_refusals(self, page: Page) -> int:
         """How many 'unusual activity' refusal notices the page shows (Vietnamese or English UI)."""
@@ -678,6 +711,10 @@ class GoogleFlowDriver:
         await page.goto(config.FLOW_URL, wait_until="domcontentloaded")
         await page.wait_for_load_state("networkidle", timeout=config.PAGE_LOAD_TIMEOUT * 1000)
 
+        # Flow sometimes opens a dialog over the home page (what's new, terms, survey): its dark backdrop
+        # catches every click, so "Dự án mới" times out until it is closed.
+        await self._dismiss_dialogs(page)
+
         # Hover vào vùng main để nút "Dự án mới" hiện ra
         logger.info("Hover để hiện nút Dự án mới …")
         try:
@@ -689,7 +726,12 @@ class GoogleFlowDriver:
         # Tìm và click nút "+ Dự án mới"
         new_btn = page.locator(_Sel.NEW_PROJECT_BTN).first
         await new_btn.wait_for(state="visible", timeout=config.PAGE_LOAD_TIMEOUT * 1000)
-        await new_btn.click()
+        try:
+            await new_btn.click(timeout=10_000)
+        except Exception:
+            # a dialog that opened late (after the first check): close it and try once more
+            await self._dismiss_dialogs(page)
+            await new_btn.click(timeout=15_000)
         logger.info("Đã click Dự án mới — chờ redirect …")
 
         # Chờ chuyển sang trang /project/<id>
@@ -1135,6 +1177,52 @@ class GoogleFlowDriver:
             raise RuntimeError(f"Đã chọn '{aspect}' trong menu tỷ lệ nhưng Flow vẫn hiển thị: {await current()}")
         logger.info("Đã chọn loại khung hình: %s (menu)", aspect)
         return True
+
+    # Buttons that close a dialog without agreeing to anything (no "Accept" / "Đồng ý": those are the user's call).
+    _DISMISS_LABELS = ("Đóng", "Close", "Bỏ qua", "Skip", "Không, cảm ơn", "No thanks", "Để sau", "Not now",
+                       "Lúc khác", "Later", "Đã hiểu", "Got it", "OK")
+
+    async def _dismiss_dialogs(self, page: Page) -> None:
+        """Closes any dialog over the page (Angular CDK overlay with a dark backdrop); logs what it said."""
+        backdrop = page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")
+        for attempt in range(3):
+            try:
+                await page.wait_for_timeout(400)
+                if not (await backdrop.count() > 0 and await backdrop.last.is_visible()):
+                    return
+                pane = page.locator(".cdk-overlay-pane").last
+                text = (await pane.inner_text(timeout=2_000)).strip().replace("\n", " | ") if await pane.count() else ""
+                logger.warning("Flow đang mở một hộp thoại che trang: %s", text[:300] or "(không có chữ)")
+                if attempt == 0:
+                    try:
+                        shot = Path.home() / "MediaStudio" / "flow-dialog.png"
+                        await page.screenshot(path=str(shot))
+                        logger.info("Đã chụp hộp thoại: %s", shot)
+                    except Exception:
+                        pass
+                clicked = False
+                for label in self._DISMISS_LABELS:
+                    btn = pane.locator(f'button:has-text("{label}"), [role="button"]:has-text("{label}")').first
+                    if await btn.count() > 0 and await btn.is_visible():
+                        await btn.click(timeout=3_000)
+                        logger.info("Đã đóng hộp thoại bằng nút '%s'.", label)
+                        clicked = True
+                        break
+                if not clicked:
+                    close_icon = pane.locator('button[aria-label*="Đóng"], button[aria-label*="Close"], '
+                                              'button[aria-label*="close"]').first
+                    if await close_icon.count() > 0 and await close_icon.is_visible():
+                        await close_icon.click(timeout=3_000)
+                        logger.info("Đã đóng hộp thoại bằng nút X.")
+                    else:
+                        await page.keyboard.press("Escape")
+                        await page.wait_for_timeout(300)
+                        if await backdrop.count() > 0 and await backdrop.last.is_visible():
+                            await backdrop.last.click(position={"x": 5, "y": 5}, force=True, timeout=2_000)
+            except Exception as e:
+                logger.info("Chưa đóng được hộp thoại (%s), thử lại …", e)
+        if await backdrop.count() > 0 and await backdrop.last.is_visible():
+            logger.error("Không đóng được hộp thoại của Flow — xem ~/MediaStudio/flow-dialog.png")
 
     async def _close_aspect_popover(self, page: Page) -> None:
         """
